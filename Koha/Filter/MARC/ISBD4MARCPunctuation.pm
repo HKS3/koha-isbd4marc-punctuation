@@ -17,11 +17,17 @@ package Koha::Filter::MARC::ISBD4MARCPunctuation;
 
 use Modern::Perl;
 
+use Exporter qw(import);
+our @EXPORT_OK = qw(
+  ATTACH_MODES DEFAULT_ATTACH_MODE DEFAULT_RULESET
+  is_valid_attach_mode rulesets ruleset_label
+);
 use MARC::Field;
 
 use base qw(Koha::RecordProcessor::Base);
 
 use Koha::Filter::MARC::ISBD4MARCPunctuation::RuleSet::LoCPCC;
+use Koha::Filter::MARC::ISBD4MARCPunctuation::RuleSet::DACH;
 
 our $NAME    = 'ISBD4MARCPunctuation';
 our $VERSION = '0.02';
@@ -80,24 +86,25 @@ so both modes yield an identical combined string.
 
 A value that already ends in a colon never takes further stacked punctuation
 (after a trailing-colon suffix from C<post>); the next subfield's pchrs is
-skipped. Mirrors the K10plus reference loop.
+skipped. Mirrors the reference loop in I<isbd.py>.
 
-=item punctuation ending in the SAME char (KNOWN GAP, deferred)
+=item punctuation ending in the SAME char (dedup, IMPLEMENTED)
 
-There is I<no> dedup when a value already ends in the I<same> punctuation
-character that is about to be added -- e.g. a value ending in C<'.'> when a
-C<'. '> is about to be appended produces a doubled C<'.. '>. This occurs in
-German (and other) cataloguing where abbreviations carry a mandatory
-terminal period (C<Aufl.>, C<Übers.>, C<Orig.>, C<Hrsg.>): the C<'.'> marks
-the abbreviation, while the C<'. '> we add marks the end of the sentence/
-unit -- the same character but a different function. German convention
-treats the combined form as a valid sentence and does I<not> duplicate the
-period (desired: C<2. Aufl.>), whereas a different punct (e.g. a colon)
-would stack cleanly (C<2. Aufl.:>). Handling this properly needs a
-"does the current value end in the char we are about to add? if so, avoid
-the duplicate" check analogous to the colon-skip -- a subtle, uncontracted
-case, so it is deliberately I<not> implemented yet. Documented as a gap;
-see also the inline note at step 4 of C<_decorate_field>.
+Step 4 of C<_decorate_field> suppresses the punctuation that is about to be
+added when the value already ends in the I<same> leading character -- e.g.
+a value ending in C<'.'> when a C<'. '> would follow is left alone
+(C<2. Aufl.>, not C<2. Aufl.. >). This occurs in German (and other)
+cataloguing where abbreviations carry a mandatory terminal period
+(C<Aufl.>, C<Übers.>, C<Orig.>, C<Hrsg.>): the C<'.'> marks the abbreviation,
+the C<'. '> we add marks the end of the unit -- same character, two
+functions, so the unit is not doubled. A I<different> punct (e.g. a colon)
+still stacks cleanly (C<2. Aufl.:>).
+
+The check generalises the colon-skip above to any leading character: it looks
+at the value decorated so far I<and> at the C<post> suffix (which is applied
+after step 4, so it must be considered here). Only the character that the
+punct I<starts> with is compared. Pinned in F<t/13-field-490.t>; the
+`.()' sentinel and the colon-skip are handled before this check.
 
 =back
 
@@ -157,11 +164,82 @@ Loads the full rules hash for a named set. Pass C<None> to get an
 empty hash (a no-op "no automatic punctuation" set). With no argument,
 returns the I<active> set's rules.
 
+Passing a set name I<activates> it (same as calling C<ruleset($name)>):
+after C<< rules_for('DACH') >>, the active set is I<DACH>, so any
+C<use_rules> alias is resolved against I<DACH> (not the previous default).
+This keeps alias resolution within the set the rules came from.
+
+=item C<rulesets>
+
+Returns the list of known rule-set identifiers (sorted). These are the
+values accepted by C<rules_for()> and C<ruleset()>.
+
+=item C<ruleset_label>
+
+Returns the human-readable display name for a rule-set identifier
+(e.g. C<DACH> -> C<D-A-CH>). With no argument, returns the label of the
+active set. The label is meant for user-facing output (a UI selector
+later on); the identifier is what the code uses.
+
 =back
 
 =cut
 
 use constant DEFAULT_RULESET => 'LoC/PCC';
+
+# The attach modes the engine implements. postfix is the default: punctuation
+# is appended to the subfield BEFORE the one that triggers it.
+use constant DEFAULT_ATTACH_MODE => 'postfix';
+use constant ATTACH_MODES => ( 'postfix', 'prefix' );
+
+sub is_valid_attach_mode {
+    my ($mode) = @_;
+    return 0 unless defined $mode;
+    return scalar grep { $_ eq $mode } ATTACH_MODES;
+}
+
+# Effective settings for this request: the plugin's, or the built-in defaults
+# when plugins are unavailable (none enabled, no DB, plugin not loaded).
+# Never dies - a broken plugin configuration must not break the display.
+# The plugin is found by its method, not its class name, so any class that
+# offers punctuation_config() is accepted (this is also what the tests stub).
+sub configured_settings {
+    my $available = eval {
+        require Koha::Plugins;
+        1;
+    };
+    return undef unless $available;
+
+    my @plugins =
+      eval { grep { $_->can('punctuation_config') } Koha::Plugins->get_enabled_plugins() };
+    return undef unless @plugins;
+
+    my $config = eval { $plugins[0]->punctuation_config };
+    return undef unless ref $config eq 'HASH';
+
+    return $config;
+}
+
+# Known rule sets: identifier => { rules => sub returning the rules hash,
+# label => display name for user-facing output }. The identifier is the
+# ASCII, hyphen-free form used in code (package names, rules_for(), tests);
+# the label is the spelling shown to humans. Adding a set = one entry here.
+my %SETS = (
+    'None' => {
+        rules => sub { {} },
+        label => 'None',
+    },
+    'LoC/PCC' => {
+        rules =>
+          \&Koha::Filter::MARC::ISBD4MARCPunctuation::RuleSet::LoCPCC::rules,
+        label => 'LoC/PCC',
+    },
+    'DACH' => {
+        rules =>
+          \&Koha::Filter::MARC::ISBD4MARCPunctuation::RuleSet::DACH::rules,
+        label => 'D-A-CH',
+    },
+);
 
 # Name of the currently selected rule set. For the moment this is a
 # package-level default; a per-plugin-instance override can be layered on
@@ -174,20 +252,33 @@ sub ruleset {
     return $ACTIVE_RULESET;
 }
 
+sub rulesets {
+    return sort keys %SETS;
+}
+
+sub ruleset_label {
+    my $set = shift;
+    $set = $ACTIVE_RULESET unless defined $set;
+    return unless defined $SETS{$set};
+    return $SETS{$set}{label};
+}
+
 sub rules_for {
     my $set = shift;
-    $set = ruleset() unless defined $set;
 
-    if ( $set eq 'None' ) {
-        return {};
+    # A named set both loads AND activates: alias resolution and later
+    # no-arg rules_for() calls must stay within the set the rules came from.
+    # (Calling with no arg keeps the current active set.)
+    if ( defined $set ) {
+        $ACTIVE_RULESET = $set;
+    }
+    else {
+        $set = ruleset();
     }
 
-    if ( $set eq 'LoC/PCC' ) {
-        return
-          Koha::Filter::MARC::ISBD4MARCPunctuation::RuleSet::LoCPCC::rules();
-    }
+    die "Unknown rule set '$set'\n" unless defined $SETS{$set};
 
-    die "Unknown rule set '$set'\n";
+    return $SETS{$set}{rules}->();
 }
 
 =head2 _resolve_cb
@@ -773,7 +864,7 @@ C<_decorate_x10_pre>. Non-I<C> subfields pass through unchanged.
 NOTE (580, \"to form\" comma): in the §4.34 example the current form has a
 comma before a later C ($a ... (1977), to form: ...) that no rule
 reproduces in the split form (the comma belongs to neither the preceding
-C value nor the following C). Following K10plus, we omit it and leave a
+C value nor the following C). Following I<isbd.py>, we omit it and leave a
 documented gap of unclear status.
 
 =cut
@@ -787,8 +878,8 @@ sub _decorate_display_text_pre {
 
 Logging hook. By default prints to STDERR via C<warn>. In Koha
 this can be overridden (or the method can be monkey-patched) to
-use Koha's internal logging. Set C to enable
-debug output.
+use Koha's internal logging. Set C<$ENV{ISBD_DEBUG}> to enable
+debug output; C<'error'> level always logs.
 
 =cut
 
@@ -809,9 +900,22 @@ active rule set (see C<rules_for>).
 
 sub filter {
     my ( $self, $record, $attach_mode ) = @_;
-    $attach_mode //= 'postfix';
 
     return $record unless defined $record and ref($record) eq 'MARC::Record';
+
+    # Precedence: explicit argument > plugin configuration > built-in default.
+    # The argument is what an embedding caller asked for; the configuration is
+    # what the administrator chose; the default keeps the plugin usable with
+    # no configuration at all (and in a DB-less test run).
+    my $config = configured_settings() || {};
+    my $ruleset =
+      defined $config->{ruleset}
+      ? $config->{ruleset}
+      : DEFAULT_RULESET;
+    $attach_mode = $config->{attach_mode}
+      unless defined $attach_mode
+      and is_valid_attach_mode($attach_mode);
+    $attach_mode = DEFAULT_ATTACH_MODE unless is_valid_attach_mode($attach_mode);
 
     my $leader = $record->leader();
 
@@ -822,7 +926,7 @@ sub filter {
     if ($punctuation_omitted) {
         $self->log( 'debug', "Processing record (leader18=$leader18)" );
 
-        my $rules = rules_for();
+        my $rules = rules_for($ruleset);
 
         foreach my $field ( $record->fields ) {
             my $tag = $field->tag();

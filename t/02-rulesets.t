@@ -1,10 +1,12 @@
 #!/usr/bin/perl
 #
-# Test the switchable RULE SETS layer (RuleSets.md):
+# Test the switchable RULE SETS layer:
 #   - ruleset() get/set accessor, defaulting to LoC/PCC
 #   - rules_for() with no argument returns the ACTIVE set
 #   - rules_for('None') returns an empty set (no-op)
 #   - rules_for('LoC/PCC') returns the LoC/PCC set
+#   - rules_for('DACH') returns the D-A-CH set
+#   - rulesets() / ruleset_label(): identifiers vs display names
 #   - rules_for(<unknown>) dies
 #   - the engine decorates via the ACTIVE set, and switching sets (here a
 #     no-op 'None') actually changes the applied rules without touching the
@@ -33,8 +35,8 @@ my $active = Koha::Filter::MARC::ISBD4MARCPunctuation::rules_for();
 ok( defined $active, 'rules_for() returns a defined hash' );
 is(
     scalar( keys %$active ),
-    96,
-    'rules_for() (active default LoC/PCC) has 96 field tags'
+    95,
+    'rules_for() (active default LoC/PCC) has 95 field tags'
 );
 my $active135 = $active->{'245'}{pchrs}{b};
 is( $active135, ' : ', 'active set 245 $b punctuation is " : " (LoC/PCC)' );
@@ -55,6 +57,61 @@ is(
     'CODE',
     "LoC/PCC 020 inline cb_pre is a code-ref"
 );
+
+# 4b. rules_for('DACH') returns the set behind the D-A-CH rules. It activates
+#     DACH (Option-2 fix) so use_rules aliases resolve against DACH, not the
+#     previous default. Note the identifier/display-name split: the code key is
+#     'DACH', the label reported for humans is 'D-A-CH'.
+my $dach = Koha::Filter::MARC::ISBD4MARCPunctuation::rules_for('DACH');
+is(
+    scalar( keys %$dach ),
+    97,
+    'rules_for(DACH) has 97 field tags (95 shared + 249 + 532)'
+);
+is(
+    ( exists $dach->{'249'} ? 1 : 0 ),
+    1,
+    'DACH set contains the German-only field 249'
+);
+is(
+    ( exists $dach->{'532'} ? 1 : 0 ),
+    1,
+    'DACH set contains the DACH-only field 532'
+);
+is(
+    ( exists $loc->{'532'} ? 1 : 0 ),
+    0,
+    'LoC/PCC set does NOT contain 532 (D-A-CH-only tag)'
+);
+is(
+    $dach->{'100'}{pchrs}{n},
+    ', ',
+    'D-A-CH 100 $n punctuation is ", " (deviates from LoC/PCC ". ")'
+);
+# Dispatching a set by name activates it (so use_rules resolves within it).
+is(
+    Koha::Filter::MARC::ISBD4MARCPunctuation::ruleset(),
+    'DACH',
+    'rules_for(DACH) activated the DACH set (alias resolution scope)'
+);
+
+# 4c. The set registry: identifiers are what the code uses, labels are what
+#     users see. DACH/D-A-CH is the one place where they differ.
+is_deeply(
+    [ Koha::Filter::MARC::ISBD4MARCPunctuation::rulesets() ],
+    [ 'DACH', 'LoC/PCC', 'None' ],
+    'rulesets() lists every known set identifier (sorted)'
+);
+is( Koha::Filter::MARC::ISBD4MARCPunctuation::ruleset_label('DACH'),
+    'D-A-CH', 'DACH label is D-A-CH' );
+is( Koha::Filter::MARC::ISBD4MARCPunctuation::ruleset_label('LoC/PCC'),
+    'LoC/PCC', 'LoC/PCC label is its own identifier' );
+is( Koha::Filter::MARC::ISBD4MARCPunctuation::ruleset_label('None'),
+    'None', 'None label is its own identifier' );
+is( Koha::Filter::MARC::ISBD4MARCPunctuation::ruleset_label(),
+    'D-A-CH', 'ruleset_label() with no arg describes the ACTIVE set' );
+ok( !defined Koha::Filter::MARC::ISBD4MARCPunctuation::ruleset_label('Nope'),
+    'ruleset_label() of an unknown set is undef' );
 
 # 5. rules_for('DoesNotExist') dies
 eval { Koha::Filter::MARC::ISBD4MARCPunctuation::rules_for('DoesNotExist') };
